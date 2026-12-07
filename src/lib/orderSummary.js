@@ -1,9 +1,17 @@
+// Fallback values only, used before /api/products' shippingConfig has loaded
+// (or if it ever fails to) -- the server's STRIPE_FREE_SHIPPING_THRESHOLD and
+// STRIPE_STANDARD_SHIPPING_AMOUNT env vars are the real source of truth,
+// since those are what Stripe actually charges at checkout. Keeping a second
+// hardcoded copy here used to let the two silently drift if either env var
+// was ever changed without a matching edit in this file.
 export const FREE_SHIPPING_THRESHOLD_CENTS = 6500
 export const STANDARD_SHIPPING_CENTS = 800
 export const PLACEHOLDER_TAX_RATE = 0.0725
 
-export function estimateStandardShippingCents(subtotalCents) {
-  return subtotalCents >= FREE_SHIPPING_THRESHOLD_CENTS ? 0 : STANDARD_SHIPPING_CENTS
+export function estimateStandardShippingCents(subtotalCents, config = {}) {
+  const freeShippingThresholdCents = config.freeShippingThresholdCents ?? FREE_SHIPPING_THRESHOLD_CENTS
+  const standardShippingCents = config.standardShippingCents ?? STANDARD_SHIPPING_CENTS
+  return subtotalCents >= freeShippingThresholdCents ? 0 : standardShippingCents
 }
 
 export function estimatePlaceholderTaxCents(subtotalCents) {

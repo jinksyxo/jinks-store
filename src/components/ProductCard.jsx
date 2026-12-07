@@ -51,6 +51,8 @@ function ProductCard({ product, isOutOfStock, onNavigate }) {
             className="product-image product-image-primary"
             src={primaryImage}
             alt={`${product.name} mockup`}
+            loading="lazy"
+            decoding="async"
           />
           {hasDistinctHoverImage ? (
             <img
@@ -58,6 +60,8 @@ function ProductCard({ product, isOutOfStock, onNavigate }) {
               src={hoverImage}
               alt=""
               aria-hidden="true"
+              loading="lazy"
+              decoding="async"
             />
           ) : null}
         </div>

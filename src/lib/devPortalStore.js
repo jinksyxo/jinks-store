@@ -24,7 +24,7 @@ async function parseJsonResponse(response) {
 
 export async function getStoredProducts() {
   const payload = await parseJsonResponse(await fetch('/api/products'))
-  return payload.products ?? []
+  return { products: payload.products ?? [], shippingConfig: payload.shippingConfig ?? null }
 }
 
 export async function getPublicShirtInventory() {

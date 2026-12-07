@@ -1899,6 +1899,12 @@
   align-self: start;
 }
 
+.dev-portal-loading {
+  padding: 3rem 1.25rem;
+  text-align: center;
+  opacity: 0.68;
+}
+
 .dev-lock {
   align-items: stretch;
 }

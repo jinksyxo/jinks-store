@@ -1,10 +1,8 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react'
 import './App.css'
 import cartLogo from '../logo asset/cart-logo.png'
 import CheckoutPage from './components/CheckoutPage'
-import DevPage from './components/DevPage'
 import TrackOrderPage from './components/TrackOrderPage'
-import LiquidGlassCarouselSection from './components/LiquidGlassCarousel'
 import ProductCard from './components/ProductCard'
 import { products } from './data/products'
 import {
@@ -17,7 +15,19 @@ import {
   updateStoredProduct,
   validatePromoCode,
 } from './lib/devPortalStore'
-import { buildEstimatedOrderSummary, FREE_SHIPPING_THRESHOLD_CENTS } from './lib/orderSummary'
+import {
+  buildEstimatedOrderSummary,
+  estimateStandardShippingCents,
+  FREE_SHIPPING_THRESHOLD_CENTS,
+} from './lib/orderSummary'
+
+// Lazy-loaded so neither ships in the main bundle every storefront visitor
+// downloads: DevPage is the password+2FA-gated admin dashboard (nobody but
+// the store owner ever renders it), and the carousel pulls in three.js/gsap
+// for a section that's currently feature-flagged off entirely (see
+// SHOW_UTAH_LOCAL_COLLECTION below).
+const DevPage = lazy(() => import('./components/DevPage'))
+const LiquidGlassCarouselSection = lazy(() => import('./components/LiquidGlassCarousel'))
 
 const merchCategoryLinks = [
   {
@@ -1197,12 +1207,14 @@ function FeaturedCarousel({ featuredItems, utahItems, onNavigate }) {
             <h2 id="utah-local-collection-heading">utah local collection</h2>
           </div>
 
-          <LiquidGlassCarouselSection
-            title="utah local collection"
-            headingId="utah-local-collection-heading"
-            items={utahItems}
-            onNavigate={onNavigate}
-          />
+          <Suspense fallback={null}>
+            <LiquidGlassCarouselSection
+              title="utah local collection"
+              headingId="utah-local-collection-heading"
+              items={utahItems}
+              onNavigate={onNavigate}
+            />
+          </Suspense>
         </div>
       ) : null}
 
@@ -1223,7 +1235,7 @@ function FeaturedCarousel({ featuredItems, utahItems, onNavigate }) {
             </button>
           ) : null}
           <div className="featured-rail" ref={featuredRailRef}>
-            {featuredItems.map((item) => (
+            {featuredItems.map((item, itemIndex) => (
               item.href ? (
                 <a
                   key={item.title}
@@ -1233,7 +1245,12 @@ function FeaturedCarousel({ featuredItems, utahItems, onNavigate }) {
                 >
                   <article className="featured-card">
                     <div className="featured-card-image">
-                      <img src={item.image} alt={item.title} />
+                      <img
+                        src={item.image}
+                        alt={item.title}
+                        loading={itemIndex === 0 ? 'eager' : 'lazy'}
+                        decoding="async"
+                      />
                     </div>
 
                     <div className="featured-card-content">
@@ -1249,7 +1266,12 @@ function FeaturedCarousel({ featuredItems, utahItems, onNavigate }) {
               ) : (
                 <article key={item.title} className="featured-card">
                   <div className="featured-card-image">
-                    <img src={item.image} alt={item.title} />
+                    <img
+                      src={item.image}
+                      alt={item.title}
+                      loading={itemIndex === 0 ? 'eager' : 'lazy'}
+                      decoding="async"
+                    />
                   </div>
 
                   <div className="featured-card-content">
@@ -1708,6 +1730,7 @@ function ProductPage({ product, shirtInventory, cartCount, onAddToCart, onNaviga
 function CartPage({
   cart,
   shirtInventory,
+  shippingConfig,
   onNavigate,
   onRemoveFromCart,
   onUpdateCartQuantity,
@@ -1719,8 +1742,15 @@ function CartPage({
   const [promoStatus, setPromoStatus] = useState('idle')
   const [promoError, setPromoError] = useState('')
 
+  const freeShippingThresholdCents =
+    shippingConfig?.freeShippingThresholdCents ?? FREE_SHIPPING_THRESHOLD_CENTS
   const subtotal = cart.reduce((sum, item) => sum + cartUnitPrice(item) * item.quantity, 0)
-  const orderSummary = buildEstimatedOrderSummary(Math.round(subtotal * 100), undefined, promoCode)
+  const subtotalCents = Math.round(subtotal * 100)
+  const shippingCents = estimateStandardShippingCents(subtotalCents, {
+    freeShippingThresholdCents,
+    standardShippingCents: shippingConfig?.standardShippingCents,
+  })
+  const orderSummary = buildEstimatedOrderSummary(subtotalCents, shippingCents, promoCode)
   // Tax depends on the shipping address, which isn't collected yet on the cart
   // page — only show the real tax once Stripe calculates it at checkout.
   const preTaxTotalCents =
@@ -1877,7 +1907,7 @@ function CartPage({
             </div>
           </div>
           <p>
-            Standard shipping is free over {formatCurrency(FREE_SHIPPING_THRESHOLD_CENTS / 100)}.
+            Standard shipping is free over {formatCurrency(freeShippingThresholdCents / 100)}.
             Tax is calculated at checkout.
           </p>
 
@@ -2467,6 +2497,7 @@ function renderPage(
   onApplyPromoCode,
   onRemovePromoCode,
   onUpdateFilmInventory,
+  shippingConfig,
 ) {
   const productSlug = productSlugFromPath(pathname)
   const matchedProduct = productSlug
@@ -2482,6 +2513,7 @@ function renderPage(
       <CartPage
         cart={cart}
         shirtInventory={shirtInventory}
+        shippingConfig={shippingConfig}
         onNavigate={onNavigate}
         onRemoveFromCart={onRemoveFromCart}
         onUpdateCartQuantity={onUpdateCartQuantity}
@@ -2590,17 +2622,19 @@ function renderPage(
     pathname === '/dev/shipping'
   ) {
     return (
-      <DevPage
-        categories={merchCategoryLinks}
-        products={customProducts}
-        onSaveProduct={onSaveProduct}
-        onUpdateProduct={onUpdateProduct}
-        onDeleteProduct={onDeleteProduct}
-        onUpdateFilmInventory={onUpdateFilmInventory}
-        onNavigate={onNavigate}
-        pathname={pathname}
-        storageError={storageError}
-      />
+      <Suspense fallback={<p className="dev-portal-loading">Loading dashboard…</p>}>
+        <DevPage
+          categories={merchCategoryLinks}
+          products={customProducts}
+          onSaveProduct={onSaveProduct}
+          onUpdateProduct={onUpdateProduct}
+          onDeleteProduct={onDeleteProduct}
+          onUpdateFilmInventory={onUpdateFilmInventory}
+          onNavigate={onNavigate}
+          pathname={pathname}
+          storageError={storageError}
+        />
+      </Suspense>
     )
   }
 
@@ -2687,6 +2721,7 @@ function App() {
   )
   const [customProducts, setCustomProducts] = useState([])
   const [shirtInventory, setShirtInventory] = useState(null)
+  const [shippingConfig, setShippingConfig] = useState(null)
   const [cart, setCart] = useState(() => readCartStorage())
   const [promoCode, setPromoCode] = useState(() => readPromoCodeStorage())
   const [storageError, setStorageError] = useState('')
@@ -2705,12 +2740,16 @@ function App() {
     let isActive = true
 
     getStoredProducts()
-      .then((storedProducts) => {
+      .then(({ products: storedProducts, shippingConfig: storedShippingConfig }) => {
         if (!isActive) {
           return
         }
 
         setCustomProducts(storedProducts)
+
+        if (storedShippingConfig) {
+          setShippingConfig(storedShippingConfig)
+        }
       })
       .catch(() => {
         if (!isActive) {
@@ -2977,6 +3016,7 @@ function App() {
         handleApplyPromoCode,
         handleRemovePromoCode,
         handleUpdateFilmInventory,
+        shippingConfig,
       )}
       <SiteFooter onNavigate={handleNavigate} />
     </main>

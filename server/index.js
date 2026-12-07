@@ -75,6 +75,26 @@ const ADMIN_TOTP_SECRET = process.env.ADMIN_TOTP_SECRET || ''
 const TWO_FACTOR_CHALLENGE_TTL_MS = 5 * 60 * 1000
 const TWO_FACTOR_MAX_ATTEMPTS = 5
 const APP_URL = process.env.APP_URL || 'http://localhost:5173'
+
+// A redeploy that drops ADMIN_PASSWORD/SESSION_SECRET from the environment
+// would otherwise fall back to these well-known defaults with no signal
+// anywhere that it happened. APP_URL being https:// is treated as "this is
+// the real deployment, not local dev" -- loud enough to be impossible to
+// miss in Railway's logs, but doesn't refuse to boot, since that would turn
+// a configuration gap into a full outage.
+if (APP_URL.startsWith('https://')) {
+  if (ADMIN_PASSWORD === 'matsumoto-dev') {
+    console.error(
+      '[SECURITY WARNING] ADMIN_PASSWORD is not set -- the admin dashboard is using the public default password. Set ADMIN_PASSWORD in the environment immediately.',
+    )
+  }
+
+  if (SESSION_SECRET === 'replace-this-session-secret') {
+    console.error(
+      '[SECURITY WARNING] SESSION_SECRET is not set -- admin session cookies are signed with a public default secret. Set SESSION_SECRET in the environment immediately.',
+    )
+  }
+}
 const STRIPE_SECRET_KEY = process.env.STRIPE_SECRET_KEY || ''
 const STRIPE_PUBLISHABLE_KEY = process.env.VITE_STRIPE_PUBLISHABLE_KEY || ''
 const STRIPE_WEBHOOK_SECRET = process.env.STRIPE_WEBHOOK_SECRET || ''
@@ -106,6 +126,15 @@ const ACCEPTED_IMAGE_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp'])
 const MAX_IMAGE_COUNT = 6
 const MAX_IMAGE_BYTES = 6 * 1024 * 1024
 const MAX_TOTAL_IMAGE_BYTES = 24 * 1024 * 1024
+// Default cap for ordinary JSON request bodies (login, cart, promo codes,
+// order lookups, admin edits) -- all of these are small payloads, so this
+// leaves generous headroom while closing off the previous default (240MB)
+// that let any of those routes be used for a trivial memory-exhaustion DoS.
+const MAX_JSON_BODY_BYTES = 256 * 1024
+// Product create/update bodies carry base64-encoded images, which run ~1.37x
+// the raw byte count, plus JSON overhead -- sized above MAX_TOTAL_IMAGE_BYTES
+// to comfortably fit that encoding, not as a new generous default.
+const MAX_PRODUCT_PAYLOAD_BYTES = 40 * 1024 * 1024
 const SESSION_TTL_MS = 1000 * 60 * 60 * 12
 const COLOR_OPTIONS = ['black', 'white', 'ash-grey']
 const SIZE_OPTIONS = ['S', 'M', 'L', 'XL']
@@ -469,6 +498,54 @@ function textResponse(response, statusCode, body, headers = {}) {
   })
   response.end(body)
 }
+
+function getClientIp(request) {
+  const forwardedFor = request.headers['x-forwarded-for']
+
+  if (typeof forwardedFor === 'string' && forwardedFor.trim()) {
+    return forwardedFor.split(',')[0].trim()
+  }
+
+  return request.socket?.remoteAddress || 'unknown'
+}
+
+// Simple in-memory fixed-window rate limiter, keyed per client IP and bucket
+// name. Good enough to blunt scripted abuse (login guessing, promo-code
+// enumeration, body-size DoS) at this store's traffic level -- it doesn't
+// survive a restart and wouldn't be sufficient across multiple instances,
+// but this deploy is a single Node process.
+const rateLimitBuckets = new Map()
+const RATE_LIMIT_SWEEP_INTERVAL_MS = 10 * 60 * 1000
+
+function enforceRateLimit(request, response, bucketName, { limit, windowMs }) {
+  const key = `${bucketName}:${getClientIp(request)}`
+  const now = Date.now()
+  const bucket = rateLimitBuckets.get(key)
+
+  if (!bucket || now - bucket.windowStart > windowMs) {
+    rateLimitBuckets.set(key, { windowStart: now, count: 1 })
+    return true
+  }
+
+  bucket.count += 1
+
+  if (bucket.count > limit) {
+    jsonResponse(response, 429, { error: 'Too many requests. Please try again shortly.' })
+    return false
+  }
+
+  return true
+}
+
+setInterval(() => {
+  const now = Date.now()
+
+  for (const [key, bucket] of rateLimitBuckets) {
+    if (now - bucket.windowStart > RATE_LIMIT_SWEEP_INTERVAL_MS) {
+      rateLimitBuckets.delete(key)
+    }
+  }
+}, RATE_LIMIT_SWEEP_INTERVAL_MS).unref()
 
 function createSignature(value) {
   return createHmac('sha256', SESSION_SECRET).update(value).digest('hex')
@@ -1406,25 +1483,48 @@ async function readLocalCustomers() {
 }
 
 async function writeLocalCustomers(customers) {
+  // Every caller re-derives and re-passes the FULL customer list on every
+  // single write (one newsletter signup, one admin edit, one order update) --
+  // diffing against what's already stored turns that into a handful of
+  // targeted upserts/deletes instead of rewriting every row every time.
   const normalizedCustomers = sortCustomers(
     customers.map(normalizeCustomerRecord).filter((customer) => customer.email),
   )
-  const insertCustomerStatement = localStoreDb.prepare(
-    'INSERT INTO customers (email, updated_at, payload) VALUES (?, ?, ?)',
+  const serializedByEmail = new Map(
+    normalizedCustomers.map((customer) => [customer.email, JSON.stringify(customer)]),
   )
+  const existingRows = localStoreDb.prepare('SELECT email, payload FROM customers').all()
+  const existingPayloadByEmail = new Map(existingRows.map((row) => [row.email, row.payload]))
+
+  const changedCustomers = normalizedCustomers.filter(
+    (customer) => existingPayloadByEmail.get(customer.email) !== serializedByEmail.get(customer.email),
+  )
+  const deletedEmails = [...existingPayloadByEmail.keys()].filter(
+    (email) => !serializedByEmail.has(email),
+  )
+
+  if (!changedCustomers.length && !deletedEmails.length) {
+    return
+  }
+
+  const upsertCustomerStatement = localStoreDb.prepare(`
+    INSERT INTO customers (email, updated_at, payload) VALUES (?, ?, ?)
+    ON CONFLICT(email) DO UPDATE SET updated_at = excluded.updated_at, payload = excluded.payload
+  `)
+  const deleteCustomerStatement = localStoreDb.prepare('DELETE FROM customers WHERE email = ?')
 
   localStoreDb.exec('BEGIN')
 
   try {
-    localStoreDb.exec('DELETE FROM customers')
-
-    normalizedCustomers.forEach((customer) => {
-      insertCustomerStatement.run(
+    changedCustomers.forEach((customer) => {
+      upsertCustomerStatement.run(
         customer.email,
         customer.updatedAt || customer.lastOrderedAt || customer.createdAt || new Date(0).toISOString(),
-        JSON.stringify(customer),
+        serializedByEmail.get(customer.email),
       )
     })
+
+    deletedEmails.forEach((email) => deleteCustomerStatement.run(email))
 
     localStoreDb.exec('COMMIT')
   } catch (error) {
@@ -1454,26 +1554,52 @@ async function writeRemoteCustomers(customers) {
     throw new Error('Hosted database client is not configured.')
   }
 
+  // Same diff-before-write approach as writeLocalCustomers -- see comment
+  // there. Matters more here since every row rewrite is a Turso network
+  // round-trip, not just a local disk write.
   const normalizedCustomers = sortCustomers(
     customers.map(normalizeCustomerRecord).filter((customer) => customer.email),
   )
+  const serializedByEmail = new Map(
+    normalizedCustomers.map((customer) => [customer.email, JSON.stringify(customer)]),
+  )
+  const existingResult = await remoteStoreClient.execute('SELECT email, payload FROM customers')
+  const existingPayloadByEmail = new Map(
+    existingResult.rows.map((row) => {
+      const parsedRow = readLibsqlRow(row)
+      return [parsedRow.email, parsedRow.payload]
+    }),
+  )
+
+  const changedCustomers = normalizedCustomers.filter(
+    (customer) => existingPayloadByEmail.get(customer.email) !== serializedByEmail.get(customer.email),
+  )
+  const deletedEmails = [...existingPayloadByEmail.keys()].filter(
+    (email) => !serializedByEmail.has(email),
+  )
+
+  if (!changedCustomers.length && !deletedEmails.length) {
+    return
+  }
+
   const transaction = await remoteStoreClient.transaction('write')
 
   try {
-    await transaction.execute('DELETE FROM customers')
-
-    if (normalizedCustomers.length) {
-      await transaction.batch(
-        normalizedCustomers.map((customer) => ({
-          sql: 'INSERT INTO customers (email, updated_at, payload) VALUES (?, ?, ?)',
-          args: [
-            customer.email,
-            customer.updatedAt || customer.lastOrderedAt || customer.createdAt || new Date(0).toISOString(),
-            JSON.stringify(customer),
-          ],
-        })),
-      )
-    }
+    await transaction.batch([
+      ...changedCustomers.map((customer) => ({
+        sql: `INSERT INTO customers (email, updated_at, payload) VALUES (?, ?, ?)
+              ON CONFLICT(email) DO UPDATE SET updated_at = excluded.updated_at, payload = excluded.payload`,
+        args: [
+          customer.email,
+          customer.updatedAt || customer.lastOrderedAt || customer.createdAt || new Date(0).toISOString(),
+          serializedByEmail.get(customer.email),
+        ],
+      })),
+      ...deletedEmails.map((email) => ({
+        sql: 'DELETE FROM customers WHERE email = ?',
+        args: [email],
+      })),
+    ])
 
     await transaction.commit()
   } catch (error) {
@@ -1571,8 +1697,19 @@ async function recordWebhookEvent(event) {
     .run(event.id, createdAt, payload)
 }
 
+// Customer-entered fields (name, address, phone) land in these CSVs and get
+// opened directly in Excel/Sheets -- a value starting with =, +, -, or @ is
+// interpreted as a formula there, so a checkout name like
+// =HYPERLINK("http://evil.example","label") would otherwise execute when the
+// file is opened. Prefixing with a plain quote forces it to render as text
+// instead (the standard CSV-injection mitigation), without changing what a
+// human reading the cell sees.
+function neutralizeCsvFormula(stringValue) {
+  return /^[=+\-@]/.test(stringValue) ? `'${stringValue}` : stringValue
+}
+
 function escapeCsvField(value) {
-  const stringValue = String(value ?? '')
+  const stringValue = neutralizeCsvFormula(String(value ?? ''))
   return /[",\n]/.test(stringValue)
     ? `"${stringValue.replaceAll('"', '""')}"`
     : stringValue
@@ -2337,6 +2474,7 @@ async function generateShippingSpreadsheet({ trigger = 'manual' } = {}) {
 }
 
 const SHIPPING_SPREADSHEET_LAST_RUN_SETTING_KEY = 'shipping_spreadsheet_last_run_date'
+let isGeneratingScheduledShippingSpreadsheet = false
 
 async function maybeRunScheduledShippingSpreadsheet() {
   // Runs every 5 minutes via setInterval with no caller to catch a
@@ -2344,6 +2482,10 @@ async function maybeRunScheduledShippingSpreadsheet() {
   // so the whole body needs to be inside the try, not just the generation
   // call. readAppSetting/writeAppSetting are real network calls (Turso) and
   // a transient failure in either was previously an unhandled rejection.
+  if (isGeneratingScheduledShippingSpreadsheet) {
+    return
+  }
+
   try {
     const { weekday, hour, dateKey } = getZonedDateParts(new Date(), SHIPPING_SPREADSHEET_TIMEZONE)
 
@@ -2361,9 +2503,15 @@ async function maybeRunScheduledShippingSpreadsheet() {
       return
     }
 
-    await writeAppSetting(SHIPPING_SPREADSHEET_LAST_RUN_SETTING_KEY, dateKey)
+    isGeneratingScheduledShippingSpreadsheet = true
 
     const result = await generateShippingSpreadsheet({ trigger: 'scheduled' })
+
+    // Only mark today as "done" once generation actually succeeds -- a
+    // transient failure (disk, Turso, Resend) should let the next 5-minute
+    // tick retry instead of silently skipping the whole day with no record
+    // it ever failed.
+    await writeAppSetting(SHIPPING_SPREADSHEET_LAST_RUN_SETTING_KEY, dateKey)
 
     if (result.created) {
       console.log(
@@ -2372,6 +2520,12 @@ async function maybeRunScheduledShippingSpreadsheet() {
     }
   } catch (error) {
     console.error('[shipping-spreadsheet] scheduled generation failed:', error)
+    await sendErrorAlertEmail(error, {
+      note: "Today's scheduled shipping spreadsheet failed to generate and will retry on the next check.",
+      source: 'scheduledShippingSpreadsheet',
+    }).catch(() => {})
+  } finally {
+    isGeneratingScheduledShippingSpreadsheet = false
   }
 }
 
@@ -2638,8 +2792,8 @@ async function subscribeCustomerToNewsletter(email) {
   return updatedCustomer
 }
 
-async function readJsonBody(request) {
-  const rawBody = await readRawBody(request)
+async function readJsonBody(request, maxBytes = MAX_JSON_BODY_BYTES) {
+  const rawBody = await readRawBody(request, maxBytes)
 
   if (!rawBody.length) {
     return {}
@@ -2652,7 +2806,7 @@ async function readJsonBody(request) {
   }
 }
 
-async function readRawBody(request, maxBytes = MAX_TOTAL_IMAGE_BYTES * 10) {
+async function readRawBody(request, maxBytes = MAX_JSON_BODY_BYTES) {
   return new Promise((resolve, reject) => {
     const chunks = []
     let totalBytes = 0
@@ -3768,7 +3922,7 @@ function normalizeRoutePath(pathname) {
   return pathname.length > 1 && pathname.endsWith('/') ? pathname.slice(0, -1) : pathname
 }
 
-async function isKnownRoute(pathname) {
+async function isKnownRoute(pathname, productsOverride) {
   const normalized = normalizeRoutePath(pathname)
 
   if (STATIC_KNOWN_ROUTES.has(normalized)) {
@@ -3782,7 +3936,7 @@ async function isKnownRoute(pathname) {
   }
 
   const slug = decodeURIComponent(productMatch[1])
-  const products = await readProducts()
+  const products = productsOverride || (await readProducts())
   return products.some((product) => product.slug === slug && product.active !== false)
 }
 
@@ -3822,13 +3976,13 @@ const STATIC_PAGE_META = {
   '/track-order': { title: `Track Your Order | ${SITE_NAME}` },
 }
 
-async function buildPageMeta(pathname) {
+async function buildPageMeta(pathname, productsOverride) {
   const normalized = normalizeRoutePath(pathname)
   const productMatch = normalized.match(/^\/products\/([^/]+)$/)
 
   if (productMatch) {
     const slug = decodeURIComponent(productMatch[1])
-    const products = await readProducts()
+    const products = productsOverride || (await readProducts())
     const product = products.find((item) => item.slug === slug && item.active !== false)
 
     if (product) {
@@ -3887,8 +4041,8 @@ function getIndexHtmlTemplate() {
   return cachedIndexHtmlTemplate
 }
 
-async function renderIndexHtmlForRoute(pathname) {
-  const meta = await buildPageMeta(pathname)
+async function renderIndexHtmlForRoute(pathname, productsOverride) {
+  const meta = await buildPageMeta(pathname, productsOverride)
   const canonicalUrl = `${APP_URL.replace(/\/$/, '')}${normalizeRoutePath(pathname)}`
   let html = getIndexHtmlTemplate()
 
@@ -3903,6 +4057,53 @@ async function renderIndexHtmlForRoute(pathname) {
   html = replaceMetaContent(html, 'name', 'twitter:image', meta.image)
 
   return html
+}
+
+// Rebuilt at most once every 5 minutes -- every hit was otherwise a full
+// products-table read (Turso round-trip in hosted mode) with no caching and
+// no Cache-Control, even though the product list rarely changes minute to
+// minute and crawlers hit this on their own schedule, not the customer's.
+let cachedSitemapXml = null
+let cachedSitemapGeneratedAt = 0
+const SITEMAP_CACHE_TTL_MS = 5 * 60 * 1000
+
+async function getSitemapXml() {
+  const now = Date.now()
+
+  if (cachedSitemapXml !== null && now - cachedSitemapGeneratedAt < SITEMAP_CACHE_TTL_MS) {
+    return cachedSitemapXml
+  }
+
+  const baseUrl = APP_URL.replace(/\/$/, '')
+  const staticPaths = [
+    '/',
+    '/tees',
+    '/dress-shirts',
+    '/bottoms',
+    '/other-merchandise',
+    '/about',
+    '/contact',
+    '/faq',
+    '/tos',
+    '/privacy-policy',
+    '/refunds',
+  ]
+  const products = await readProducts()
+  const productPaths = products
+    .filter((product) => product.active !== false)
+    .map((product) => `/products/${encodeURIComponent(product.slug)}`)
+  const urls = [...staticPaths, ...productPaths].map((path) => `${baseUrl}${path}`)
+
+  cachedSitemapXml = [
+    '<?xml version="1.0" encoding="UTF-8"?>',
+    '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">',
+    ...urls.map((url) => `  <url><loc>${url}</loc></url>`),
+    '</urlset>',
+    '',
+  ].join('\n')
+  cachedSitemapGeneratedAt = now
+
+  return cachedSitemapXml
 }
 
 const server = http.createServer(async (request, response) => {
@@ -4008,7 +4209,17 @@ const server = http.createServer(async (request, response) => {
 
     if (request.method === 'GET' && pathname === '/api/products') {
       const products = await readProducts()
-      jsonResponse(response, 200, { products: products.map(publicProduct) })
+      jsonResponse(response, 200, {
+        products: products.map(publicProduct),
+        // Lets the cart page's estimated total and "free shipping over $X"
+        // copy track whatever these env vars actually are, instead of a
+        // second hardcoded copy on the client silently drifting from what
+        // Stripe actually charges if these are ever changed.
+        shippingConfig: {
+          freeShippingThresholdCents: STRIPE_FREE_SHIPPING_THRESHOLD,
+          standardShippingCents: STRIPE_STANDARD_SHIPPING_AMOUNT,
+        },
+      })
       return
     }
 
@@ -4017,43 +4228,19 @@ const server = http.createServer(async (request, response) => {
     // written, which is exactly how the 10 live product pages ended up
     // missing from it.
     if ((request.method === 'GET' || request.method === 'HEAD') && pathname === '/sitemap.xml') {
-      const baseUrl = APP_URL.replace(/\/$/, '')
-      const staticPaths = [
-        '/',
-        '/tees',
-        '/dress-shirts',
-        '/bottoms',
-        '/other-merchandise',
-        '/about',
-        '/contact',
-        '/faq',
-        '/tos',
-        '/privacy-policy',
-        '/refunds',
-      ]
-      const products = await readProducts()
-      const productPaths = products
-        .filter((product) => product.active !== false)
-        .map((product) => `/products/${encodeURIComponent(product.slug)}`)
-      const urls = [...staticPaths, ...productPaths].map((path) => `${baseUrl}${path}`)
-      const xml = [
-        '<?xml version="1.0" encoding="UTF-8"?>',
-        '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">',
-        ...urls.map((url) => `  <url><loc>${url}</loc></url>`),
-        '</urlset>',
-        '',
-      ].join('\n')
+      const xml = await getSitemapXml()
+      const headers = {
+        'Content-Type': 'application/xml; charset=utf-8',
+        'Cache-Control': `public, max-age=${SITEMAP_CACHE_TTL_MS / 1000}`,
+      }
 
       if (request.method === 'HEAD') {
-        response.writeHead(200, {
-          'Content-Type': 'application/xml; charset=utf-8',
-          'Content-Length': Buffer.byteLength(xml),
-        })
+        response.writeHead(200, { ...headers, 'Content-Length': Buffer.byteLength(xml) })
         response.end()
         return
       }
 
-      response.writeHead(200, { 'Content-Type': 'application/xml; charset=utf-8' })
+      response.writeHead(200, headers)
       response.end(xml)
       return
     }
@@ -4065,6 +4252,10 @@ const server = http.createServer(async (request, response) => {
     }
 
     if (request.method === 'POST' && pathname === '/api/newsletter/subscribe') {
+      if (!enforceRateLimit(request, response, 'newsletter', { limit: 5, windowMs: 15 * 60 * 1000 })) {
+        return
+      }
+
       const body = await readJsonBody(request)
       const validationErrors = validateNewsletterSubscribePayload(body)
 
@@ -4079,6 +4270,10 @@ const server = http.createServer(async (request, response) => {
     }
 
     if (request.method === 'POST' && pathname === '/api/promo-code/validate') {
+      if (!enforceRateLimit(request, response, 'promo-code', { limit: 10, windowMs: 5 * 60 * 1000 })) {
+        return
+      }
+
       if (!stripeClient) {
         jsonResponse(response, 503, { valid: false, error: 'Stripe secret key is not configured.' })
         return
@@ -4111,6 +4306,10 @@ const server = http.createServer(async (request, response) => {
     }
 
     if (request.method === 'POST' && pathname === '/api/checkout/session') {
+      if (!enforceRateLimit(request, response, 'checkout-session', { limit: 30, windowMs: 10 * 60 * 1000 })) {
+        return
+      }
+
       const body = await readJsonBody(request)
       const payloadErrors = validateCheckoutPayload(body)
 
@@ -4207,6 +4406,18 @@ const server = http.createServer(async (request, response) => {
     }
 
     if (request.method === 'GET' && pathname.startsWith('/api/checkout/session/')) {
+      // Can't require the customer's email as a second factor here the way
+      // /api/orders/track does -- Stripe's redirect back to /checkout/return
+      // only carries ?session_id=, and the whole point of this call is to
+      // tell the client who the order belongs to. A Checkout Session id is
+      // high-entropy (not guessable) and this is the same trust model Stripe
+      // itself uses to let a session id stand in as a bearer credential, but
+      // rate-limit it anyway so a leaked id can't be used to script repeated
+      // lookups.
+      if (!enforceRateLimit(request, response, 'checkout-session-lookup', { limit: 30, windowMs: 10 * 60 * 1000 })) {
+        return
+      }
+
       if (!STRIPE_SECRET_KEY || !stripeClient) {
         jsonResponse(response, 503, { error: 'Stripe secret key is not configured.' })
         return
@@ -4252,6 +4463,10 @@ const server = http.createServer(async (request, response) => {
     }
 
     if (request.method === 'POST' && pathname === '/api/orders/track') {
+      if (!enforceRateLimit(request, response, 'orders-track', { limit: 10, windowMs: 10 * 60 * 1000 })) {
+        return
+      }
+
       const body = await readJsonBody(request)
       const reference = String(body.reference || '').trim().toLowerCase()
       const email = String(body.email || '').trim().toLowerCase()
@@ -4525,33 +4740,59 @@ const server = http.createServer(async (request, response) => {
         return
       }
 
-      const updatedOrder = normalizeStripeOrderRecord({
-        ...existingOrder,
-        fulfillmentStatus: body.fulfillmentStatus,
-        refundStatus: body.refundStatus,
-        shippingCarrier: String(body.shippingCarrier || '').trim(),
-        trackingNumber: String(body.trackingNumber || '').trim(),
-        fulfillmentNotes: String(body.fulfillmentNotes || '').trim(),
-        updatedAt: new Date().toISOString(),
-      })
+      // Serialized against webhook fulfillment (and the other order-writing
+      // admin route below) through the same queue, with a fresh read taken
+      // once this task actually runs -- otherwise this whole-table rewrite
+      // could silently clobber a concurrent write based on the `orders`
+      // snapshot read above, which may already be stale by now.
+      let queuedResult
 
-      await writeStripeOrders(
-        orders.map((order) => (order.sessionId === sessionId ? updatedOrder : order)),
-      )
+      try {
+        queuedResult = await enqueueStripeFulfillment(async () => {
+          const latestOrders = await readStripeOrders()
+          const latestExistingOrder = latestOrders.find((order) => order.sessionId === sessionId)
 
-      // Email the customer the moment fulfillment status is manually moved
-      // to "shipped" -- not on every save, so editing fulfillment notes or
-      // refund status (or re-saving an already-shipped order) doesn't spam
-      // a repeat email.
-      let shippedEmail = null
-      const justMarkedShipped =
-        updatedOrder.fulfillmentStatus === 'shipped' && existingOrder.fulfillmentStatus !== 'shipped'
+          if (!latestExistingOrder) {
+            throw new Error('Order not found.')
+          }
 
-      if (justMarkedShipped) {
-        shippedEmail = await sendOrderShippedEmail(updatedOrder)
+          const nextOrders = updateStripeOrderRecord(latestOrders, {
+            sessionId,
+            fulfillmentStatus: body.fulfillmentStatus,
+            refundStatus: body.refundStatus,
+            shippingCarrier: String(body.shippingCarrier || '').trim(),
+            trackingNumber: String(body.trackingNumber || '').trim(),
+            fulfillmentNotes: String(body.fulfillmentNotes || '').trim(),
+            updatedAt: new Date().toISOString(),
+          })
+
+          await writeStripeOrders(nextOrders)
+
+          const nextOrder = nextOrders.find((order) => order.sessionId === sessionId)
+
+          // Email the customer the moment fulfillment status is manually moved
+          // to "shipped" -- not on every save, so editing fulfillment notes or
+          // refund status (or re-saving an already-shipped order) doesn't spam
+          // a repeat email.
+          const justMarkedShipped =
+            nextOrder.fulfillmentStatus === 'shipped' && latestExistingOrder.fulfillmentStatus !== 'shipped'
+
+          return {
+            updatedOrder: nextOrder,
+            shippedEmail: justMarkedShipped ? await sendOrderShippedEmail(nextOrder) : null,
+          }
+        })
+      } catch (error) {
+        jsonResponse(response, 404, {
+          error: error instanceof Error ? error.message : 'Order not found.',
+        })
+        return
       }
 
-      jsonResponse(response, 200, { order: publicStripeOrder(updatedOrder), shippedEmail })
+      jsonResponse(response, 200, {
+        order: publicStripeOrder(queuedResult.updatedOrder),
+        shippedEmail: queuedResult.shippedEmail,
+      })
       return
     }
 
@@ -4583,17 +4824,26 @@ const server = http.createServer(async (request, response) => {
         // does not mark the order shipped or email the customer. Shipping
         // is a separate, manual step (the fulfillment status dropdown)
         // since the label may sit printed on a desk for a while first.
-        const updatedOrder = normalizeStripeOrderRecord({
-          ...existingOrder,
-          shippingCarrier: labelResult.shippingCarrier,
-          trackingNumber: labelResult.trackingNumber,
-          labelUrl: labelResult.labelUrl,
-          updatedAt: new Date().toISOString(),
-        })
+        //
+        // The Shippo call above can take real time -- only this orders-file
+        // write needs to be serialized against webhook fulfillment and the
+        // other order-writing admin route above, so it re-reads fresh and
+        // enqueues just this part rather than holding up the whole
+        // fulfillment queue for the duration of a slow label purchase.
+        const updatedOrder = await enqueueStripeFulfillment(async () => {
+          const latestOrders = await readStripeOrders()
+          const nextOrders = updateStripeOrderRecord(latestOrders, {
+            sessionId,
+            shippingCarrier: labelResult.shippingCarrier,
+            trackingNumber: labelResult.trackingNumber,
+            labelUrl: labelResult.labelUrl,
+            updatedAt: new Date().toISOString(),
+          })
 
-        await writeStripeOrders(
-          orders.map((order) => (order.sessionId === sessionId ? updatedOrder : order)),
-        )
+          await writeStripeOrders(nextOrders)
+
+          return nextOrders.find((order) => order.sessionId === sessionId)
+        })
 
         jsonResponse(response, 200, {
           order: publicStripeOrder(updatedOrder),
@@ -4670,6 +4920,14 @@ const server = http.createServer(async (request, response) => {
     }
 
     if (request.method === 'POST' && pathname === '/api/admin/login') {
+      // The 2FA step below already caps incorrect codes per challenge token,
+      // but nothing previously limited guesses at the password itself --
+      // without ADMIN_TOTP_SECRET configured, a correct password alone
+      // grants a session, so this is the only brute-force guard it gets.
+      if (!enforceRateLimit(request, response, 'admin-login', { limit: 10, windowMs: 15 * 60 * 1000 })) {
+        return
+      }
+
       const body = await readJsonBody(request)
       const submittedPassword = Buffer.from(String(body.password || ''))
       const expectedPassword = Buffer.from(ADMIN_PASSWORD)
@@ -4849,7 +5107,7 @@ const server = http.createServer(async (request, response) => {
         return
       }
 
-      const body = await readJsonBody(request)
+      const body = await readJsonBody(request, MAX_PRODUCT_PAYLOAD_BYTES)
       const validationErrors = validateProductPayload(body)
 
       if (validationErrors.length) {
@@ -4895,7 +5153,7 @@ const server = http.createServer(async (request, response) => {
         return
       }
 
-      const body = await readJsonBody(request)
+      const body = await readJsonBody(request, MAX_PRODUCT_PAYLOAD_BYTES)
       const requestedExistingImages = Array.isArray(body.existingImages)
         ? body.existingImages
             .map((image) =>
@@ -5089,9 +5347,14 @@ const server = http.createServer(async (request, response) => {
         return
       }
 
-      const routeExists = await isKnownRoute(pathname)
+      // Both isKnownRoute and renderIndexHtmlForRoute independently need the
+      // product list for a /products/:slug path -- read it once here and
+      // share it instead of two full table reads per page view.
+      const isProductRoute = /^\/products\/[^/]+$/.test(normalizeRoutePath(pathname))
+      const routeProducts = isProductRoute ? await readProducts() : null
+      const routeExists = await isKnownRoute(pathname, routeProducts)
       const statusCode = routeExists ? 200 : 404
-      const html = await renderIndexHtmlForRoute(pathname)
+      const html = await renderIndexHtmlForRoute(pathname, routeProducts)
       const headers = {
         'Content-Type': 'text/html; charset=utf-8',
         'Content-Length': Buffer.byteLength(html),
