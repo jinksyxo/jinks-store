@@ -3655,8 +3655,30 @@ const STATIC_MIME_TYPES_BY_EXTENSION = {
 // different status (used for the SPA shell on an unknown route -- the
 // visitor still gets the app, but a crawler or uptime monitor sees a real
 // 404 instead of 200 everywhere).
+// Last-resort backstop for a read failure that only surfaces once streaming
+// has already started (file deleted between the isFile() check above and
+// the actual read, a permissions error, a disk error) -- an 'error' event
+// with no listener crashes the whole process, which is the exact failure
+// mode this function exists to rule out.
+function handleStaticFileStreamError(error, filePath, response) {
+  console.error('[static-file-stream]', filePath, error)
+
+  if (!response.headersSent) {
+    textResponse(response, 500, 'Could not read file.')
+    return
+  }
+
+  response.destroy()
+}
+
 function serveStaticFile(response, filePath, request, options = {}) {
-  if (!existsSync(filePath)) {
+  // A request for a path that resolves to a directory (e.g. a bare
+  // /uploads/ hit, which plenty of scanners probe unprompted) used to reach
+  // createReadStream() below with no guard -- streaming a directory throws
+  // EISDIR asynchronously on the stream, which (with no error listener
+  // attached) is an unhandled error that crashes the whole process, not
+  // just this one request.
+  if (!existsSync(filePath) || !statSync(filePath).isFile()) {
     textResponse(response, 404, 'Not found.')
     return
   }
@@ -3694,7 +3716,9 @@ function serveStaticFile(response, filePath, request, options = {}) {
         'Content-Range': `bytes ${start}-${end}/${fileSize}`,
         'Accept-Ranges': 'bytes',
       })
-      createReadStream(filePath, { start, end }).pipe(response)
+      createReadStream(filePath, { start, end })
+        .on('error', (error) => handleStaticFileStreamError(error, filePath, response))
+        .pipe(response)
       return
     }
 
@@ -3707,7 +3731,9 @@ function serveStaticFile(response, filePath, request, options = {}) {
     'Content-Length': fileSize,
     'Accept-Ranges': 'bytes',
   })
-  createReadStream(filePath).pipe(response)
+  createReadStream(filePath)
+    .on('error', (error) => handleStaticFileStreamError(error, filePath, response))
+    .pipe(response)
 }
 
 // Mirrors the client router's known static paths (src/App.jsx) -- kept as
