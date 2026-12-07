@@ -2367,19 +2367,35 @@ function SocialIcon({ kind }) {
 }
 
 function AsciiAnimation() {
-  const videoRef = useRef(null)
+  // React never actually sets the `muted` HTML *attribute* for a declarative
+  // `muted` prop on <video> -- only the JS property, and only once this
+  // component's effect runs. The `autoplay` attribute below IS rendered
+  // immediately, though, so the browser's own native autoplay check (which
+  // runs as soon as the element mounts) was evaluating an effectively
+  // unmuted video, getting rejected by WebKit's autoplay policy, and that
+  // rejection carried over to our later, correctly-muted play() call too --
+  // every cold load failed with NotAllowedError, confirmed by instrumenting
+  // HTMLMediaElement.prototype.play in production.
+  //
+  // Fixed by dropping the native `autoplay` attribute entirely (so the
+  // browser's own attribute-driven check never runs) and using a callback
+  // ref instead of an effect -- callback refs fire synchronously during
+  // React's commit, before the browser paints, which is early enough to set
+  // `.muted` before anything ever tries to play the video.
+  const cleanupRef = useRef(null)
 
-  useEffect(() => {
-    const video = videoRef.current
+  const setVideoRef = (video) => {
+    if (cleanupRef.current) {
+      cleanupRef.current()
+      cleanupRef.current = null
+    }
 
     if (!video) {
       return
     }
 
-    // Mobile autoplay only fires reliably when `muted` is set as a DOM
-    // property before play() is attempted — the JSX `muted` attribute alone
-    // doesn't always win that race, especially on iOS Safari.
     video.muted = true
+    video.defaultMuted = true
 
     const attemptPlay = () => {
       const playPromise = video.play()
@@ -2416,21 +2432,46 @@ function AsciiAnimation() {
       document.addEventListener(eventName, retryOnFirstInteraction, { once: true, passive: true }),
     )
 
-    return () => {
+    // This video lives in the footer, below the fold -- a visitor typically
+    // scrolls to reach it without ever firing any of the events above (a
+    // trackpad/wheel scroll isn't a pointerdown/touchstart/keydown), so the
+    // retry above can go its entire visit without triggering even though it
+    // never played. Retrying again the moment it actually scrolls into view
+    // covers that gap directly, on top of whatever page-wide gesture may or
+    // may not have happened already.
+    const intersectionObserver =
+      typeof IntersectionObserver === 'undefined'
+        ? null
+        : new IntersectionObserver(
+            (entries) => {
+              if (entries.some((entry) => entry.isIntersecting) && video.paused) {
+                attemptPlay()
+              }
+            },
+            { threshold: 0.1 },
+          )
+
+    intersectionObserver?.observe(video)
+
+    const stopObservingOncePlaying = () => intersectionObserver?.disconnect()
+    video.addEventListener('playing', stopObservingOncePlaying, { once: true })
+
+    cleanupRef.current = () => {
       video.removeEventListener('loadeddata', attemptPlay)
+      video.removeEventListener('playing', stopObservingOncePlaying)
       interactionEvents.forEach((eventName) =>
         document.removeEventListener(eventName, retryOnFirstInteraction),
       )
+      intersectionObserver?.disconnect()
     }
-  }, [])
+  }
 
   return (
     <video
-      ref={videoRef}
+      ref={setVideoRef}
       className="ascii-gif"
       src="/footer-animation.mp4"
       aria-label="Looping footer animation"
-      autoPlay
       loop
       muted
       playsInline
